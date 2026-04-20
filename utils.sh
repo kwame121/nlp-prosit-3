@@ -1,0 +1,171 @@
+#!/bin/bash
+
+# ==================== CONFIGURATION ====================
+# Set these variables according to your environment and needs
+
+# Main directories
+#.... directories to add to root.......
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIR_PATH="${DIR_PATH:-$SCRIPT_DIR}" # the root directory of the project
+DATA_ROOT="$DIR_PATH/data" # a folder that stores all the data generated from pipeline
+FAIRSEQ_ROOT="$DIR_PATH/fairseq_" # the root directory of the fairseq repository
+KENLM_ROOT="$DIR_PATH/kenlm/build/bin"  # Path to KenLM installation
+VENV_PATH="$DIR_PATH/venv"    # Path to virtual environment (optional)
+RVAD_ROOT="$DIR_PATH/rVADfast/src/rVADfast" # the root directory of the rVADfast repository
+
+GANS_OUTPUT_PHONES="$DATA_ROOT/transcription_phones"
+
+# Wav2Vec-U GAN checkpoint for run_eval.sh / w2vu_generate.py (path to checkpoint_best.pt).
+# Hydra multirun with PREFIX=w2v_unsup_gan_xp typically writes under
+# ./multirun/YYYY-MM-DD/HH-MM-SS/ relative to the cwd used for training; or set explicitly, e.g.:
+# export MODEL_PATH=/absolute/path/to/checkpoint_best.pt
+# After train_gans (Hydra multirun), checkpoints often live under the cwd used for training, e.g.:
+#   ./multirun/YYYY-MM-DD/HH-MM-SS/checkpoint_best.pt
+# or copy RESULTS_DIR/training1.log and search for save_dir. Set MODEL_PATH before run_eval.sh.
+MODEL_PATH="${MODEL_PATH:-}"
+
+
+
+
+# ==================== HELPER FUNCTIONS ====================
+
+#fairseq file paths with slight changes made 
+SPEECHPROCS="$DIR_PATH/rVADfast/src/rVADfast/speechproc/speechproc.py"
+PREPARE_AUDIO="$FAIRSEQ_ROOT/examples/wav2vec/unsupervised/scripts/prepare_audio.sh"
+ADD_SELF_LOOP_SIMPLE="$FAIRSEQ_ROOT/examples/speech_recognition/kaldi/add-self-loop-simple.cc"
+OPENFST_PATH="$DIR_PATH/fairseq/examples/speech_recognition/kaldi/kaldi_initializer.py"
+
+
+# Arguments/variables
+NEW_SAMPLE_PCT=0.5
+MIN_PHONES=3
+NEW_BATCH_SIZE=32
+PHONEMIZER="G2P"
+LANG="en"
+
+#models 
+FASTTEXT_LIB_MODEL="$DIR_PATH/lid_model/lid.176.bin"  # the path to the language identification model
+MODEL="$DIR_PATH/pre-trained/wav2vec_vox_new.pt" # the path to the pre-trained wav2vec model for audio feature extraction
+
+# Dataset specifics
+DATASET_NAME="librispeech"
+
+# LibriSpeech roots under project dataset/ (OpenSLR 12 layout). Override via run_wav2vec.sh positional args.
+DATASET_ROOT="$DIR_PATH/dataset"
+LIBRISPEECH_TRAIN_AUDIO="$DATASET_ROOT/train-clean-100/LibriSpeech/train-clean-100"
+LIBRISPEECH_VAL_AUDIO="$DATASET_ROOT/dev-clean/LibriSpeech/dev-clean"
+# Optional test split (e.g. dataset/test-clean/LibriSpeech/test-clean). Leave empty to skip test.tsv.
+LIBRISPEECH_TEST_AUDIO="${LIBRISPEECH_TEST_AUDIO:-}"
+# LibriSpeech original-books: use full tree (OpenSLR has most text under books/ascii/, some under books/utf-8/).
+LIBRISPEECH_BOOKS_ROOT="$DATASET_ROOT/original-books/LibriSpeech/books"
+# Legacy utf-8-only subtree (small); used only if LIBRISPEECH_BOOKS_ROOT is missing.
+LIBRISPEECH_BOOKS_UTF8="$DATASET_ROOT/original-books/LibriSpeech/books/utf-8"
+# Set to 1 to force rebuilding data/librispeech_books_concat.txt from disk even if it exists.
+LIBRISPEECH_BOOKS_CONCAT_REBUILD="${LIBRISPEECH_BOOKS_CONCAT_REBUILD:-}"
+# Default concatenated book corpus consumed as UNLABELLED_TEXT when not passed explicitly
+UNLABELLED_TEXT_CONCAT="$DATA_ROOT/librispeech_books_concat.txt"
+
+# Optional caps for wav2vec_manifest.py (unset = use all utterances under the audio root).
+# Example quick dev run: export MANIFEST_MAX_TRAIN_FILES=3000 MANIFEST_MAX_VAL_FILES=500
+MANIFEST_MAX_TRAIN_FILES="${MANIFEST_MAX_TRAIN_FILES:-}"
+MANIFEST_MAX_VAL_FILES="${MANIFEST_MAX_VAL_FILES:-}"
+MANIFEST_MAX_TEST_FILES="${MANIFEST_MAX_TEST_FILES:-}"
+MANIFEST_MAX_TRAIN_HOURS="${MANIFEST_MAX_TRAIN_HOURS:-}"
+MANIFEST_MAX_VAL_HOURS="${MANIFEST_MAX_VAL_HOURS:-}"
+MANIFEST_MAX_TEST_HOURS="${MANIFEST_MAX_TEST_HOURS:-}"
+MANIFEST_SEED="${MANIFEST_SEED:-42}"
+
+# Output directories (will be created if they don't exist)
+MANIFEST_DIR="$DATA_ROOT/manifests" # the directory that stores the manifest files for the audio dataset
+NONSIL_AUDIO="$DATA_ROOT/processed_audio/" #the directory that stores the audio files with silence removed 
+MANIFEST_NONSIL_DIR="$DATA_ROOT/manifests_nonsil" #the directory that stores the manifest files foe audio dataset with silence removed
+CLUSTERING_DIR="$DATA_ROOT/clustering/$DATASET_NAME"  #stores the output of audio processing, the psuedophonemes(cluster IDs), Audio features
+RESULTS_DIR="$DATA_ROOT/results/$DATASET_NAME" # Stores all the training information of the gans
+CHECKPOINT_DIR="$DATA_ROOT/checkpoints/$DATASET_NAME" # stores the progress checkpoint file which keeps track of processes implemented 
+LOG_DIR="$DATA_ROOT/logs/$DATASET_NAME" #stores the pipeline logs 
+TEXT_OUTPUT="$DATA_ROOT/text" # stores the processes output from the prepared text function 
+
+
+# Checkpoint file to track progress
+CHECKPOINT_FILE="$CHECKPOINT_DIR/progress.checkpoint"
+
+
+# Log message with timestamp
+log() {
+    local message="$1"
+    local timestamp=$(date +"%Y-%m-%d %H:%M:%S")
+    echo "[$timestamp] $message" | tee -a "$LOG_DIR/pipeline.log"
+}
+
+# Check if a step has been completed
+is_completed() {
+    local step="$1"
+    if [ -f "$CHECKPOINT_FILE" ]; then
+        grep -q "^$step:COMPLETED$" "$CHECKPOINT_FILE" && return 0
+    fi
+    return 1
+}
+
+# Check if a step is in progress (for recovery after crash)
+is_in_progress() {
+    local step="$1"
+    if [ -f "$CHECKPOINT_FILE" ]; then
+        grep -q "^$step:IN_PROGRESS$" "$CHECKPOINT_FILE" && return 0
+    fi
+    return 1
+}
+
+# Mark a step as completed
+mark_completed() {
+    local step="$1"
+    echo "$step:COMPLETED" >> "$CHECKPOINT_FILE"
+    log "Marked step '$step' as completed"
+}
+
+# Mark a step as in progress
+mark_in_progress() {
+    local step="$1"
+    # First remove any existing in-progress markers for this step
+    if [ -f "$CHECKPOINT_FILE" ]; then
+        sed -i "/^$step:IN_PROGRESS$/d" "$CHECKPOINT_FILE"
+    fi
+    echo "$step:IN_PROGRESS" >> "$CHECKPOINT_FILE"
+    log "Marked step '$step' as in progress"
+}
+
+# Remove all :IN_PROGRESS lines left from a crashed or killed run so steps can restart.
+clear_stale_checkpoint_in_progress() {
+    if [ ! -f "$CHECKPOINT_FILE" ]; then
+        return 0
+    fi
+    if grep -q ':IN_PROGRESS$' "$CHECKPOINT_FILE"; then
+        sed -i '/:IN_PROGRESS$/d' "$CHECKPOINT_FILE"
+        log "Cleared stale :IN_PROGRESS lines in $CHECKPOINT_FILE (resume after crash)"
+    fi
+}
+
+setup_path() {
+    export HYDRA_FULL_ERROR=1
+    export LD_LIBRARY_PATH="${KALDI_ROOT}/src/lib:${KENLM_ROOT}/lib:${LD_LIBRARY_PATH:-}"
+}
+
+
+# Activate virtual environment if provided
+
+activate_venv() {
+    if [ -n "$VENV_PATH" ]; then
+        log "Activating virtual environment at $VENV_PATH"
+        source "$VENV_PATH/bin/activate"
+    fi
+}
+
+
+# Create directories if they don't exist
+create_dirs() {
+    mkdir -p "$MANIFEST_DIR" "$CLUSTERING_DIR" "$MANIFEST_NONSIL_DIR" \
+             "$RESULTS_DIR" "$CHECKPOINT_DIR" "$LOG_DIR" "$TEXT_OUTPUT" "$GANS_OUTPUT_PHONES"
+}
+
+
+
+

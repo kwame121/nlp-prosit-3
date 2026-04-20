@@ -1,0 +1,15 @@
+/data/
+/cuda-repo-wsl-ubuntu-12-3-local_12.3.0-1_amd64/
+/venv/
+/multirun/
+/pre-trained/
+/sequence/
+/dataset/
+/kenlm
+/fairseq_
+*.log
+*.deb
+__pycache__/
+lid_model/lid.176.bin
+lid_model/
+*.pyc
